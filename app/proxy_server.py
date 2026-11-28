@@ -14,7 +14,15 @@ Caching model
   origin's current version, then a retryable 503.
 * Slow upstream fills do not block requests whose interval is already fully
   cached: cache lookups happen under a short per-file lock and network fetches
-  run without holding it. Identical in-flight fills are coalesced.
+  run without holding it. Identical in-flight fills are coalesced by a
+  generation-scoped key (see below).
+* Clearing the cache advances a generation counter. Fills started before the
+  clear and reads in progress when it ran keep the pre-clear generation and may
+  still use their validated bytes, but they write and join coalescing only
+  within their own generation. A request arriving after the clear joins no
+  pre-clear fill, starts its own fetch, and its writes are the only ones the
+  snapshot total reflects. Missing-segment reads always finish via their own
+  cache entry, so a cleared entry can never surface as ``502``.
 """
 
 from __future__ import annotations
@@ -195,6 +203,9 @@ class VersionEntry:
     content_type: str
     segments: list[Segment] = field(default_factory=list)
     last_access: float = field(default_factory=time.time)
+    # Cache generation this entry was created in. Fills carry the generation
+    # they observed when the read started; see ProxyCache.clear().
+    generation: int = 0
 
     @property
     def cached_bytes(self) -> int:
@@ -207,12 +218,19 @@ class ProxyCache:
         self._entries: dict[str, dict[str, VersionEntry]] = {}
         self._path_locks: dict[str, asyncio.Lock] = {}
         self._meta_lock = asyncio.Lock()
-        # (path, etag, start, end) -> future of an in-flight upstream fill
-        self._inflight: dict[tuple[str, str, int, int], asyncio.Future] = {}
-        # Result payload (FullRepresentation) for finished in-flight fills.
-        self._inflight_results: dict[tuple[str, str, int, int], object] = {}
+        # Fills are coalesced only within one cache generation. The key keeps
+        # the generation so a pre-clear fill can never be joined by a request
+        # that arrived after ``clear()``.
+        # (generation, path, etag, start, end) -> future of an in-flight fill.
+        # The future resolves to the validated bytes or a FullRepresentation;
+        # no result is retained after completion, so a cached full
+        # representation can never be replayed for a later request.
+        self._inflight: dict[tuple[int, str, str, int, int], asyncio.Future] = {}
         self._inflight_lock = asyncio.Lock()
         self.total_bytes = 0
+        # Bumped by clear(); entries and fills from older generations are kept
+        # alive for their own readers but are invisible to new ones.
+        self.generation = 0
 
     async def path_lock(self, path: str) -> asyncio.Lock:
         async with self._meta_lock:
@@ -222,15 +240,25 @@ class ProxyCache:
                 self._path_locks[path] = lock
             return lock
 
-    def get(self, path: str, etag: str) -> VersionEntry | None:
-        return self._entries.get(path, {}).get(etag)
+    def current_generation(self) -> int:
+        """Snapshot the generation a request will operate under."""
+        return self.generation
 
     def create_or_touch(self, path: str, etag: str, size: int,
-                        content_type: str) -> VersionEntry:
+                        content_type: str, generation: int | None = None) -> VersionEntry:
+        gen = self.generation if generation is None else generation
+        if gen != self.generation:
+            # This read was already in progress when the cache was cleared.
+            # Its entry stays detached: the reader may still use validated
+            # bytes, but the entry is never registered, counted, or joined by
+            # post-clear requests.
+            return VersionEntry(etag=etag, size=size,
+                                content_type=content_type, generation=gen)
         bucket = self._entries.setdefault(path, {})
         entry = bucket.get(etag)
         if entry is None:
-            entry = VersionEntry(etag=etag, size=size, content_type=content_type)
+            entry = VersionEntry(etag=etag, size=size, content_type=content_type,
+                                 generation=gen)
             bucket[etag] = entry
         entry.last_access = time.time()
         self._evict_versions(path)
@@ -241,9 +269,16 @@ class ProxyCache:
               data: bytes) -> None:
         before = entry.cached_bytes
         merge_segment(entry.segments, start, end, data)
-        self.total_bytes += entry.cached_bytes - before
+        delta = entry.cached_bytes - before
         entry.last_access = time.time()
-        self._evict_bytes()
+        # A fill that outlived ``clear()`` writes only into its detached entry:
+        # the pre-clear reader may use those bytes, but neither the snapshot
+        # nor ``total_bytes`` (which must describe post-clear writes only)
+        # sees them.
+        if (entry.generation == self.generation
+                and self._entries.get(path, {}).get(entry.etag) is entry):
+            self.total_bytes += delta
+            self._evict_bytes()
 
     def _evict_versions(self, path: str) -> None:
         bucket = self._entries.get(path) or {}
@@ -265,35 +300,36 @@ class ProxyCache:
             if not self._entries[path]:
                 del self._entries[path]
 
-    async def inflight_join(self, key: tuple[str, str, int, int]):
-        """Return (future, cached_result, is_owner).
+    async def inflight_join(self, key: tuple[int, str, str, int, int]):
+        """Return (future, is_owner).
 
         The owner must perform the fetch and call ``inflight_finish``;
-        waiters simply await the owner's future.
+        waiters ``await`` the owner's future, which resolves to the fill's
+        payload (validated bytes ``bytes`` or a ``FullRepresentation``).
+        ``key`` embeds the cache generation, so post-clear requests never join
+        a pre-clear fill.
         """
         async with self._inflight_lock:
             fut = self._inflight.get(key)
             if fut is not None:
-                return fut, self._inflight_results.get(key), False
+                return fut, False
             fut = asyncio.get_running_loop().create_future()
             self._inflight[key] = fut
-            return fut, None, True
+            return fut, True
 
-    async def inflight_finish(self, key: tuple[str, str, int, int],
+    async def inflight_finish(self, key: tuple[int, str, str, int, int],
                               exc: BaseException | None,
-                              result: object = None) -> None:
+                              payload: object = None) -> None:
         async with self._inflight_lock:
             fut = self._inflight.pop(key, None)
-            if exc is None:
-                self._inflight_results[key] = result
-            else:
-                self._inflight_results.pop(key, None)
-        if fut is None:
-            return
+            if fut is None or fut.done():
+                # clear() discarded this generation's bookkeeping; the fill
+                # completed for its own reader and nothing can join it.
+                return
         if exc is not None:
             fut.set_exception(exc)
         else:
-            fut.set_result(None)
+            fut.set_result(payload)
 
     def snapshot(self) -> dict:
         out: dict[str, list[dict]] = {}
@@ -307,15 +343,24 @@ class ProxyCache:
                     "segments": [[s.start, s.end] for s in entry.segments],
                     "last_access": round(entry.last_access, 3),
                     "content_type": entry.content_type,
+                    "generation": entry.generation,
                 })
-        return {"total_bytes": self.total_bytes, "files": out}
+        return {"generation": self.generation,
+                "total_bytes": self.total_bytes, "files": out}
 
-    def clear(self) -> None:
+    def clear(self) -> int:
+        """Drop everything visible to new requests; return the new generation.
+
+        Fills that are still in flight are left alone: their owner finishes,
+        hands the validated bytes to the readers that started before the
+        clear, and the old-generation key simply becomes unjoinable. No
+        bookkeeping is popped here, so a waiter already blocked on an old
+        future is always released by its owner.
+        """
+        self.generation += 1
         self._entries.clear()
         self.total_bytes = 0
-        # In-flight fills keep their own futures/results; drop stale result
-        # payloads so a later identical fill starts from an empty cache.
-        self._inflight_results.clear()
+        return self.generation
 
 
 CACHE = ProxyCache()
@@ -424,20 +469,36 @@ async def ensure_segment(path: str, entry: VersionEntry,
     Returns a ``FullRepresentation`` when the origin answered with a whole new
     representation (version changed); otherwise the bytes are stored into
     *entry* and ``None`` is returned.
+
+    Coalescing is scoped to ``entry.generation``: a request that started after
+    ``clear()`` has a fresh entry and therefore never waits on a fill that
+    belongs to the cleared cache. A waiter still resolves through its *own*
+    entry, which the owner's generation shares.
     """
-    key = (path, entry.etag, start, end)
-    existing_future, existing_result, is_owner = await CACHE.inflight_join(key)
+    key = (entry.generation, path, entry.etag, start, end)
+    existing_future, is_owner = await CACHE.inflight_join(key)
     if not is_owner:
-        await existing_future  # exception propagates to waiters
-        return existing_result
+        # The owner returns the validated bytes (or the full representation)
+        # through the future. Store into *this* reader's entry as well: after
+        # a clear, readers of the same generation hold separate detached
+        # entries, and each must complete from the one shared upstream fill.
+        result = await existing_future  # exceptions propagate to waiters
+        if isinstance(result, FullRepresentation):
+            return result
+        if isinstance(result, bytes):
+            lock = await CACHE.path_lock(path)
+            async with lock:
+                CACHE.store(path, entry, start, end, result)
+        return None
     exc: BaseException | None = None
-    full: FullRepresentation | None = None
+    payload: object = None
     try:
         try:
             data = await fetch_range(path, entry.etag, entry.size, start, end)
         except FullRepresentation as fr:
-            full = fr
+            payload = fr
         else:
+            payload = data
             lock = await CACHE.path_lock(path)
             async with lock:
                 CACHE.store(path, entry, start, end, data)
@@ -445,17 +506,18 @@ async def ensure_segment(path: str, entry: VersionEntry,
         exc = e
         raise
     finally:
-        await CACHE.inflight_finish(key, exc, full)
-    return full
+        await CACHE.inflight_finish(key, exc, payload)
+    return payload if isinstance(payload, FullRepresentation) else None
 
 
 async def store_full_representation(path: str, fr: FullRepresentation,
-                                    content_type: str) -> VersionEntry:
+                                    content_type: str,
+                                    generation: int | None = None) -> VersionEntry:
     """Validate and cache a whole representation returned for a range call."""
     lock = await CACHE.path_lock(path)
     async with lock:
         entry = CACHE.create_or_touch(
-            path, fr.etag, len(fr.body), content_type)
+            path, fr.etag, len(fr.body), content_type, generation)
         if entry.size != len(fr.body):
             raise UpstreamError(
                 502, "full representation length changed mid-response", 1)
@@ -478,6 +540,11 @@ def error_response(exc: UpstreamError) -> JSONResponse:
 async def handle_ranged_get(path: str, range_header: str,
                             include_body: bool) -> Response:
     last_mismatch: VersionMismatch | None = None
+    # A read is pinned to the generation current when it starts. If the cache
+    # is cleared while it is running, its validated bytes remain usable for
+    # this request only: writes go to a detached entry and never become
+    # visible, counted, or joinable in the post-clear cache.
+    generation = CACHE.current_generation()
 
     for attempt in range(MAX_VERSION_RETRIES):
         try:
@@ -487,7 +554,8 @@ async def handle_ranged_get(path: str, range_header: str,
 
         lock = await CACHE.path_lock(path)
         async with lock:
-            entry = CACHE.create_or_touch(path, etag, size, content_type)
+            entry = CACHE.create_or_touch(path, etag, size, content_type,
+                                          generation)
             outcome, parsed = parse_range_result(range_header, size)
             if outcome == "bad":
                 return JSONResponse(
@@ -522,25 +590,28 @@ async def handle_ranged_get(path: str, range_header: str,
                 fr = full_reprs[-1]
                 try:
                     new_entry = await store_full_representation(
-                        path, fr, content_type)
+                        path, fr, content_type, generation)
                 except UpstreamError as exc:
                     return error_response(exc)
                 if new_entry.etag != etag:
                     last_mismatch = VersionMismatch(etag, new_entry.etag)
                     etag, size = new_entry.etag, new_entry.size
-                    entry = new_entry
-                    # Re-parse the requested range against the new size.
-                    outcome, parsed = parse_range_result(range_header, size)
-                    if outcome != "ok" or parsed is None:
-                        return error_response(UpstreamError(
-                            503, "version changed and range no longer satisfiable; retry", 1))
-                    start, end = parsed
-                    still = missing_intervals(entry.segments, start, end)
-                    if still:
-                        # Whole body was stored, so this should not happen.
-                        return error_response(UpstreamError(
-                            502, "new representation incomplete after full fetch", 1))
-                    cache_state = "MISS"
+                # The whole validated body lives in *new_entry*. This request
+                # may predate a clear (then new_entry is detached and only this
+                # reader sees it) or not; either way, answer from those bytes
+                # instead of issuing further range fills.
+                entry = new_entry
+                outcome, parsed = parse_range_result(range_header, size)
+                if outcome != "ok" or parsed is None:
+                    return error_response(UpstreamError(
+                        503, "version changed and range no longer satisfiable; retry", 1))
+                start, end = parsed
+                still = missing_intervals(entry.segments, start, end)
+                if still:
+                    # Whole body was stored, so this should not happen.
+                    return error_response(UpstreamError(
+                        502, "new representation incomplete after full fetch", 1))
+                cache_state = "MISS"
 
         async with lock:
             still_missing = missing_intervals(entry.segments, start, end)
@@ -570,6 +641,7 @@ async def handle_ranged_get(path: str, range_header: str,
 
 
 async def handle_full_get(path: str, include_body: bool) -> Response:
+    generation = CACHE.current_generation()
     try:
         etag, size, content_type = await fetch_metadata(path)
     except UpstreamError as exc:
@@ -594,7 +666,8 @@ async def handle_full_get(path: str, include_body: bool) -> Response:
             502, "origin full-body length disagrees with Content-Length", 1))
     lock = await CACHE.path_lock(path)
     async with lock:
-        entry = CACHE.create_or_touch(path, got_etag, size, content_type)
+        entry = CACHE.create_or_touch(path, got_etag, size, content_type,
+                                      generation)
         CACHE.store(path, entry, 0, size - 1, resp.content)
     return Response(
         content=resp.content if include_body else b"",

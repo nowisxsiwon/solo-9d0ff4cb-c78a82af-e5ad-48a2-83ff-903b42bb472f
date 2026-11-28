@@ -36,8 +36,9 @@ class OriginState:
     version: int = 1
     # Delay applied to requests that carry a Range header (seconds).
     range_delay: float = 0.0
-    # Only delay the next N range requests; <= 0 means "every range request".
-    delay_remaining: int = 0
+    # Remaining delayed range requests: -1 delays every range request, 0
+    # delays none. ``/__admin/delay`` resets it (``count=0`` -> -1).
+    delay_remaining: int = -1
     # When > 0, answer that many range requests with a 206 whose body length
     # disagrees with the advertised Content-Range (proxy validation test).
     corrupt_remaining: int = 0
@@ -169,11 +170,15 @@ async def get_file_range(name: str, request: Request):
         range_header = request.headers.get("range")
 
         if range_header and delay > 0:
-            # A finite budget counts down; delay_remaining == 0 means "every
-            # range request" while range_delay is positive.
-            if STATE.delay_remaining > 0:
+            # -1 means "every range request"; otherwise a finite budget counts
+            # down and stops delaying once it is exhausted.
+            if STATE.delay_remaining == -1:
+                do_delay = True
+            elif STATE.delay_remaining > 0:
                 STATE.delay_remaining -= 1
-            do_delay = True
+                do_delay = True
+            else:
+                do_delay = False
         else:
             do_delay = False
 
@@ -292,9 +297,10 @@ async def set_version(payload: VersionIn, request: Request):
 async def set_delay(payload: DelayIn, request: Request):
     with STATE.lock:
         STATE.range_delay = payload.seconds
-        STATE.delay_remaining = payload.count
+        STATE.delay_remaining = payload.count if payload.count > 0 else -1
     log_request(request, 200, note=f"delay={payload.seconds}s count={payload.count}")
-    return {"range_delay": payload.seconds, "delay_remaining": payload.count}
+    return {"range_delay": payload.seconds,
+            "delay_remaining": STATE.delay_remaining}
 
 
 @app.post("/__admin/corrupt")

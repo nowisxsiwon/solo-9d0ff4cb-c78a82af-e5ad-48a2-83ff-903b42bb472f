@@ -302,6 +302,105 @@ def main() -> int:
     check("identical in-flight ranges coalesce to one upstream fill",
           upstream_gets == ["bytes=3000-3099"], str(upstream_gets))
 
+    # ---- 13. cache clear while a fill is in flight -------------------------
+    # A clear must publish an empty cache immediately: the next read of the
+    # same missing segment starts its own fill instead of waiting for (or
+    # failing on) the pre-clear fill. The pre-clear reader still gets its
+    # validated bytes and those bytes never show up in the post-clear snapshot.
+    admin("/__admin/version", {"version": 4})
+    origin_v4 = origin_full()
+    etag_v4 = admin("/__admin/state", method="GET")["etag"]
+    request(PROXY, "/__proxy/cache/clear", method="POST")
+    admin("/__admin/delay", {"seconds": 2.0, "count": 1})
+    clear_logs()
+    cleared: dict = {}
+
+    def clear_racing_fill() -> None:
+        t0 = time.monotonic()
+        cleared["old"] = request(PROXY, PATH, headers={"Range": "bytes=0-999"})
+        cleared["old_elapsed"] = time.monotonic() - t0
+
+    old_thread = threading.Thread(target=clear_racing_fill)
+    old_thread.start()
+    time.sleep(0.4)  # the first fill is now waiting on the delayed origin
+    request(PROXY, "/__proxy/cache/clear", method="POST")
+    t_new = time.monotonic()
+    st_new, h_new, b_new = request(PROXY, PATH, headers={"Range": "bytes=0-999"})
+    new_elapsed = time.monotonic() - t_new
+    old_thread.join(timeout=20)
+
+    check("post-clear read does not wait for the pre-clear fill",
+          st_new == 206 and b_new == origin_v4[:1000] and new_elapsed < 1.5,
+          f"status={st_new} elapsed={new_elapsed:.2f}")
+    check("pre-clear read still returns its validated bytes",
+          cleared["old"][0] == 206 and cleared["old"][2] == origin_v4[:1000],
+          f"status={cleared['old'][0]}")
+    snap = cache_snapshot()
+    check("snapshot total matches the sum of its segments",
+          snap["total_bytes"] == sum(e["cached_bytes"] for f in snap["files"].values()
+                                     for e in f))
+    check("snapshot shows only post-clear writes",
+          snap["total_bytes"] == 1000
+          and [(e["etag"], e["segments"]) for e in snap["files"].get(PATH, [])]
+          == [(etag_v4, [[0, 999]])], json.dumps(snap["files"]))
+    get_ranges = [r["range"] for r in origin_requests() if r["method"] == "GET"]
+    check("post-clear read fetched the gap independently",
+          get_ranges.count("bytes=0-999") == 2, str(get_ranges))
+    admin("/__admin/delay", {"seconds": 0, "count": 0})
+
+    # ---- 14. pre-clear fill meets a version switch / full 200 after clear --
+    request(PROXY, "/__proxy/cache/clear", method="POST")
+    admin("/__admin/version", {"version": 4})
+    admin("/__admin/delay", {"seconds": 2.0, "count": 1})
+    clear_logs()
+    cleared = {}
+
+    def slow_old_read() -> None:
+        t0 = time.monotonic()
+        cleared["old"] = request(PROXY, PATH, headers={"Range": "bytes=5000-5099"})
+        cleared["old_elapsed"] = time.monotonic() - t0
+
+    old_thread = threading.Thread(target=slow_old_read)
+    old_thread.start()
+    time.sleep(0.5)
+    request(PROXY, "/__proxy/cache/clear", method="POST")
+    v5 = admin("/__admin/version", {"version": 5})
+    origin_v5 = origin_full()
+    st_new, h_new, b_new = request(PROXY, PATH, headers={"Range": "bytes=5000-5099"})
+    old_thread.join(timeout=20)
+    st_old, h_old, b_old = cleared["old"]
+    check("post-clear read after origin switch gets new version",
+          st_new == 206 and b_new == origin_v5[5000:5100]
+          and h_new.get("etag") == v5["etag"], f"status={st_new} etag={h_new.get('etag')}")
+    check("pre-clear read finishing on a 200 uses one validated representation",
+          st_old == 206 and len(b_old) == 100
+          and b_old in (origin_v4[5000:5100], origin_v5[5000:5100])
+          and h_old.get("content-range") == "bytes 5000-5099/20000",
+          f"status={st_old} etag={h_old.get('etag')} len={len(b_old)}")
+    snap = cache_snapshot()
+    check("stale full-body reply stayed out of the post-clear cache",
+          snap["total_bytes"] == 100
+          and [(e["etag"], e["segments"]) for e in snap["files"].get(PATH, [])]
+          == [(v5["etag"], [[5000, 5099]])], json.dumps(snap["files"]))
+    admin("/__admin/delay", {"seconds": 0, "count": 0})
+
+    # ---- 15. coalescing still works between two clears ---------------------
+    request(PROXY, "/__proxy/cache/clear", method="POST")
+    admin("/__admin/delay", {"seconds": 1.5, "count": 0})
+    clear_logs()
+
+    def coalesced_read(_i: int):
+        return request(PROXY, PATH, headers={"Range": "bytes=3000-3099"})
+
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        joined = list(pool.map(coalesced_read, range(5)))
+    admin("/__admin/delay", {"seconds": 0, "count": 0})
+    check("five concurrent post-clear reads all succeed",
+          all(st == 206 and b == origin_v5[3000:3100] for st, _, b in joined))
+    upstream_gets = [r["range"] for r in origin_requests() if r["method"] == "GET"]
+    check("same-version post-clear reads still coalesce to one fill",
+          upstream_gets == ["bytes=3000-3099"], str(upstream_gets))
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
